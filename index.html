@@ -146,6 +146,11 @@ main { max-width: 660px; margin: 0 auto; padding: 14px 12px 110px; display: flex
 .sum span { font-size: 12.5px; font-weight: 600; padding: 4px 10px; border-radius: 12px; background: var(--tint); color: var(--green); }
 .sum span.dup { background: #eef1f2; color: var(--muted); }
 .sum span.bad { background: #fff2e0; color: var(--warn); }
+.sum span.rep { background: #fdecea; color: #b3261e; }
+.cand.isdup { border-color: #f5c2bd; background: #fffafa; }
+.cand.off img { opacity: .55; max-height: 90px; object-fit: cover; object-position: left top; }
+.dupban { background: #fdecea; border: 1px solid #f5c2bd; border-radius: 10px; padding: 10px; font-size: 13.5px; color: #8a1c13; display: flex; flex-direction: column; gap: 8px; }
+.duptg { display: flex; gap: 8px; flex-wrap: wrap; }
 .bulk { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; background: var(--tint); border-radius: 12px; padding: 10px; font-size: 14px; color: var(--green); font-weight: 600; }
 .bulk select { font: inherit; padding: 8px; border-radius: 8px; border: 1px solid #d1d7db; background: #fff; }
 .cand { border: 1px solid var(--line); border-radius: 12px; padding: 10px; display: flex; flex-direction: column; gap: 8px; background: #fbfdfd; }
@@ -265,7 +270,7 @@ window.CONFIG = {
       <div id="reslist" style="display:flex;flex-direction:column;gap:12px"></div>
     </div>
   </section>
-  <div class="ver" id="ver">Versión 24/11/2026 · tóricas y no tóricas, positivas y negativas, tallas 11–14 mm</div>
+  <div class="ver" id="ver">Versión 02/12/2026 · escaneo por zonas, repetidas y fotos rápidas</div>
 </main>
 
 <div class="scrim" id="scrim"></div>
@@ -354,12 +359,69 @@ const fmtT = (t) => t == null ? "talla ¿?" : t.toFixed(1).replace(".", ",") + "
 const modelOrder = (m) => { const l = { modelo: m }; return (tipoOf(l) === "toric" ? 0 : 100) + (tallaOf(l) || 99); };
 const API = (CONFIG.API_URL || "").trim();
 const KEY = "stock-eyecryl-bcn-reservas";
-const state = { talla: "", res: {}, extra: [], deleted: new Set(), fotos: {}, lastScan: 0, loaded: false, filter: "", q: "", page: "disponibles", busy: 0 };
+const state = { talla: "", res: {}, extra: [], deleted: new Set(), fotos: {}, fv: {}, lastScan: 0, loaded: false, filter: "", q: "", page: "disponibles", busy: 0 };
 function allLenses() {
   const seen = new Set(LENTES.map((l) => String(l.id)));
   return LENTES.concat((state.extra || []).filter((l) => l && l.id && !seen.has(String(l.id)) && seen.add(String(l.id))))
     .filter((l) => !state.deleted.has(String(l.id)))
-    .map((l) => state.fotos[String(l.id)] ? Object.assign({}, l, { foto: state.fotos[String(l.id)] }) : l);
+    .map((l) => { const f = fotoOf(l); return f === l.foto ? l : Object.assign({}, l, { foto: f }); });
+}
+
+/* ---------- Fotos: viajan aparte de los datos y se guardan en el móvil (IndexedDB) ----------
+   El servidor solo manda, para cada lente, la «versión» de su foto (fecha). La página pide las fotos que
+   le faltan en grupos pequeños y las guarda; así guardar o reservar es rápido aunque haya cientos de lentes. */
+const PH = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="420" height="160"><rect width="100%" height="100%" fill="#e9f1f2"/><text x="50%" y="54%" font-family="Arial" font-size="18" fill="#8aa3a7" text-anchor="middle">Cargando foto…</text></svg>');
+const fotoMem = new Map();      // id -> { v, d }
+const wantFoto = new Set();
+let fotoTimer = null, fotoBusy = false, renderTimer = null;
+const idb = {
+  db: null,
+  open() {
+    if (this.db) return Promise.resolve(this.db);
+    return new Promise((ok, ko) => {
+      try {
+        const r = indexedDB.open("stock-eyecryl-fotos", 1);
+        r.onupgradeneeded = () => r.result.createObjectStore("f");
+        r.onsuccess = () => { this.db = r.result; ok(this.db); };
+        r.onerror = () => ko(r.error);
+      } catch (e) { ko(e); }
+    });
+  },
+  async all() {
+    const db = await this.open();
+    return new Promise((ok) => {
+      const out = []; const tx = db.transaction("f", "readonly"); const cur = tx.objectStore("f").openCursor();
+      cur.onsuccess = () => { const c = cur.result; if (c) { out.push([c.key, c.value]); c.continue(); } else ok(out); };
+      cur.onerror = () => ok(out);
+    });
+  },
+  async put(id, val) { try { const db = await this.open(); db.transaction("f", "readwrite").objectStore("f").put(val, id); } catch (e) {} }
+};
+function fotoOf(l) {
+  const id = String(l.id), v = state.fv && state.fv[id];
+  if (v) {
+    const c = fotoMem.get(id);
+    if (c && c.v === v) return c.d;
+    wantFoto.add(id); scheduleFotos();
+    return c ? c.d : (l.foto || PH);
+  }
+  return (state.fotos && state.fotos[id]) || l.foto || PH;
+}
+function rememberFoto(id, v, d) { const val = { v, d }; fotoMem.set(String(id), val); idb.put(String(id), val); }
+function scheduleFotos() { if (!fotoTimer) fotoTimer = setTimeout(fetchFotos, 250); }
+function renderSoon() { clearTimeout(renderTimer); renderTimer = setTimeout(render, 150); }
+async function fetchFotos() {
+  fotoTimer = null;
+  if (fotoBusy || !API || !wantFoto.size) return;
+  fotoBusy = true;
+  const ids = [...wantFoto].slice(0, 20); ids.forEach((id) => wantFoto.delete(id));
+  try {
+    const j = await (await fetch(API + (API.includes("?") ? "&" : "?") + "fotos=" + encodeURIComponent(ids.join(",")), { cache: "no-store" })).json();
+    for (const id of ids) if (j.fotos && j.fotos[id]) rememberFoto(id, state.fv[id], j.fotos[id]);
+    renderSoon();
+  } catch (e) { ids.forEach((id) => wantFoto.add(id)); await new Promise((r) => setTimeout(r, 3000)); }
+  fotoBusy = false;
+  if (wantFoto.size) scheduleFotos();
 }
 const byId = { get: (id) => allLenses().find((l) => String(l.id) === String(id)) };
 let pending = null, lastId = null, toastTimer = null, who = "";
@@ -546,7 +608,11 @@ function readLocalFotos() { try { return JSON.parse(store.get(KEY_F) || "{}") ||
 async function saveFotos(list) {
   list.forEach((x) => { state.fotos[String(x.id)] = x.foto; }); render();
   if (!API) { try { localStorage.setItem(KEY_F, JSON.stringify(state.fotos)); return true; } catch (e) { return false; } }
-  try { const j = await post({ action: "fotos", fotos: list }); render(); return !!j.ok; } catch (e) { return false; }
+  try {
+    const j = await post({ action: "fotos", fotos: list });
+    list.forEach((x) => { const v = state.fv[String(x.id)]; if (v) rememberFoto(x.id, v, x.foto); });
+    render(); return !!j.ok;
+  } catch (e) { return false; }
 }
 function readLocalDeleted() { try { return new Set(JSON.parse(store.get(KEY_D) || "[]") || []); } catch (e) { return new Set(); } }
 function applyServer(j) {
@@ -554,10 +620,13 @@ function applyServer(j) {
   if (j.lentes) state.extra = j.lentes;
   if (j.eliminadas) state.deleted = new Set(j.eliminadas.map(String));
   if (j.ultimoEscaneo != null) state.lastScan = Number(j.ultimoEscaneo) || 0;
-  if (j.fotos) state.fotos = j.fotos;
+  if (j.fv) state.fv = j.fv;
+  if (j.fotos && !j.fv) state.fotos = j.fotos;     // servidor antiguo (sin versiones de foto)
 }
 async function post(body) {
-  const j = await (await fetch(API, { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify(body) })).json();
+  const resp = await fetch(API, { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify(body) });
+  const txt = await resp.text(); let j;
+  try { j = JSON.parse(txt); } catch (e) { throw new Error("Respuesta no válida del servidor: " + txt.slice(0, 120)); }
   applyServer(j); return j;
 }
 function readLocalLenses() { try { return JSON.parse(store.get(KEY_L) || "[]") || []; } catch (e) { return []; } }
@@ -584,6 +653,7 @@ async function saveLenses(nuevas) {
   state.busy++;
   try {
     const j = await post({ action: "añadir", lentes: nuevas });
+    nuevas.forEach((l) => { const v = state.fv[String(l.id)]; if (v && l.foto) rememberFoto(l.id, v, l.foto); });
     render(); return !!j.ok;
   } catch (e) { return false; } finally { state.busy--; }
 }
@@ -808,7 +878,7 @@ function cropRel(src, pos, x1, y1, x2, y2, outH, filter) {
   return c;
 }
 function jpegSmall(canvas) {
-  for (const q of [0.72, 0.6, 0.5, 0.4]) { const u = canvas.toDataURL("image/jpeg", q); if (u.length < 42000) return u; }
+  for (const q of [0.7, 0.6, 0.5, 0.4]) { const u = canvas.toDataURL("image/jpeg", q); if (u.length < 30000) return u; }
   return canvas.toDataURL("image/jpeg", 0.35);
 }
 async function ocrField(w, src, pos, box, wl) {
@@ -875,34 +945,63 @@ function blank(c) {   // lienzo vacío (pasa en algunos móviles con fotos muy g
 function freeCanvas(c) { if (c) { c.width = 0; c.height = 0; } }
 /* Varias pasadas: a distintos tamaños (sirve tanto para una foto de cerca de un lateral
    como para una foto de toda la estantería) y, si no aparece nada, con otro binarizado y más contraste. */
+/* Busca todas las etiquetas de la foto:
+   1) la foto entera a buena resolución;
+   2) la foto dividida en zonas solapadas, cada una ampliada (fotos de estanterías con muchas cajas);
+   3) si aún no hay nada: foto reducida (laterales muy de cerca), otro binarizado y más contraste.
+   Todas las posiciones se pasan a la foto base, que es la que se usa para recortar y leer el texto. */
 async function findLabels(img, Z, onPass) {
-  const longest = Math.max(img.naturalWidth, img.naturalHeight);
-  const base = longest <= 2100 ? Math.min(4000, longest * 2) : Math.min(3200, longest);
-  const plan = [{ L: base }];
-  for (const L of [2400, 1600, 1000]) if (L < base * 0.85) plan.push({ L });
-  plan.push({ L: Math.min(2000, base), bin: "GlobalHistogram", extra: true });
-  plan.push({ L: Math.min(2000, base), filter: "grayscale(1) contrast(1.8)", extra: true });
+  const W = img.naturalWidth, H = img.naturalHeight, longest = Math.max(W, H);
+  let baseL = longest <= 2100 ? Math.min(4000, longest * 2) : Math.min(3200, longest);
+  let base = toCanvas(img, baseL);
+  if (blank(base)) { freeCanvas(base); baseL = Math.min(baseL, 1800); base = toCanvas(img, baseL); }
+  const kb = base.width / W;                      // natural -> base
   const found = new Map();
-  const keep = new Set();
-  for (let p = 0; p < plan.length; p++) {
-    const st = plan[p];
-    if (st.extra && found.size) break;
-    onPass && onPass(p, plan.length);
-    let c = toCanvas(img, st.L, st.filter);
-    if (blank(c)) { freeCanvas(c); c = toCanvas(img, Math.min(st.L, 1600), st.filter); }
+  const opts = (bin) => ({ formats: ["DataMatrix"], tryHarder: true, tryRotate: true, tryDownscale: true, maxNumberOfSymbols: 255, binarizer: bin || "LocalAverage" });
+  const mapPos = (p, f) => { const m = (q) => ({ x: f(q).x, y: f(q).y }); return { topLeft: m(p.topLeft), topRight: m(p.topRight), bottomRight: m(p.bottomRight), bottomLeft: m(p.bottomLeft) }; };
+  async function run(c, toBase, bin) {
     let res = [];
-    try {
-      res = await Z.readBarcodes(c.getContext("2d").getImageData(0, 0, c.width, c.height),
-        { formats: ["DataMatrix"], tryHarder: true, tryRotate: true, tryDownscale: true, maxNumberOfSymbols: 255, binarizer: st.bin || "LocalAverage" });
-    } catch (e) { console.warn("lectura", e); }
-    let used = false;
+    try { res = await Z.readBarcodes(c.getContext("2d").getImageData(0, 0, c.width, c.height), opts(bin)); } catch (e) { console.warn("lectura", e); }
     for (const r of res) {
       if (!r.isValid) continue;
       const u = parseUDI(r.text);
-      if (u && !found.has(u.sn)) { found.set(u.sn, { r, u, canvas: c }); used = true; }
+      if (!u || found.has(u.sn)) continue;
+      found.set(u.sn, { r: { text: r.text, position: toBase ? mapPos(r.position, toBase) : r.position }, u, canvas: base });
     }
-    if (used) keep.add(c); else freeCanvas(c);
   }
+  // 1) foto entera
+  onPass && onPass(0, 3);
+  await run(base, null);
+  // 2) zonas solapadas
+  if (longest >= 1000) {
+    const portrait = H >= W;
+    const rows = portrait ? 3 : 2, cols = portrait ? 2 : 3, ov = 0.22;
+    const tw = W / cols, th = H / rows;
+    let n = 0;
+    for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+      onPass && onPass(1 + (++n) / (rows * cols), 3);
+      const sx = Math.max(0, c * tw - tw * ov / 2), sy = Math.max(0, r * th - th * ov / 2);
+      const sw = Math.min(W - sx, tw * (1 + ov)), sh = Math.min(H - sy, th * (1 + ov));
+      const kt = Math.min(2.5, 2000 / Math.max(sw, sh));
+      const t = document.createElement("canvas"); t.width = Math.round(sw * kt); t.height = Math.round(sh * kt);
+      const g = t.getContext("2d", { willReadFrequently: true }); g.imageSmoothingQuality = "high"; g.fillStyle = "#fff"; g.fillRect(0, 0, t.width, t.height);
+      g.drawImage(img, sx, sy, sw, sh, 0, 0, t.width, t.height);
+      await run(t, (q) => ({ x: (sx + q.x / kt) * kb, y: (sy + q.y / kt) * kb }));
+      freeCanvas(t);
+    }
+  }
+  // 3) último recurso
+  if (!found.size) {
+    const extra = [{ L: 1200 }, { L: Math.min(2000, baseL), bin: "GlobalHistogram" }, { L: Math.min(2000, baseL), filter: "grayscale(1) contrast(1.8)" }];
+    for (const st of extra) {
+      if (found.size) break;
+      const c = toCanvas(img, st.L, st.filter);
+      const f = base.width / c.width;
+      await run(c, (q) => ({ x: q.x * f, y: q.y * f }), st.bin);
+      freeCanvas(c);
+    }
+  }
+  if (!found.size) freeCanvas(base);
   return [...found.values()];
 }
 
@@ -965,8 +1064,8 @@ async function processPhoto(file, idx, total) {
     const knownT = new Set(allLenses().map((l) => String(l.sn)).concat(allLenses().map((l) => String(l.id))));
     const tableT = gtinTable();
     for (const c of viaText) {
-      if (knownT.has(c.sn)) { scan.dup++; scan.fotos[c.sn] = scan.fotos[c.sn] || c.foto; continue; }
-      if (scan.cands.some((x) => x.sn === c.sn)) { scan.dup++; continue; }
+      if (knownT.has(c.sn)) { scan.dup++; const kl = stockLensBySn(c.sn); scan.fotos[kl ? kl.id : c.sn] = scan.fotos[kl ? kl.id : c.sn] || c.foto; scan.cands.push(repeatedCand(c, c.foto, "stock")); continue; }
+      if (scan.cands.some((x) => x.sn === c.sn)) { scan.dup++; scan.cands.push(repeatedCand(c, c.foto, "lote")); continue; }
       scan.cands.push(c);
     }
     return;
@@ -977,8 +1076,16 @@ async function processPhoto(file, idx, total) {
   let w = null;
   for (let i = 0; i < labels.length; i++) {
     const { r, u, canvas } = labels[i];
-    if (known.has(u.sn)) { scan.dup++; const kl = byId.get(u.sn); const cr = CROP[kl ? tipoOf(kl) : "phakic"]; scan.fotos[u.sn] = jpegSmall(cropRel(canvas, r.position, cr[0], cr[1], cr[2], cr[3], 230)); continue; }
-    if (scan.cands.some((c) => c.sn === u.sn)) { scan.dup++; const c = scan.cands.find((x) => x.sn === u.sn); const cr = CROP[c.tipo || "phakic"]; c.foto = jpegSmall(cropRel(canvas, r.position, cr[0], cr[1], cr[2], cr[3], 230)); continue; }
+    if (known.has(u.sn)) {
+      scan.dup++; const kl = stockLensBySn(u.sn); const cr = CROP[kl ? tipoOf(kl) : "phakic"];
+      const f = jpegSmall(cropRel(canvas, r.position, cr[0], cr[1], cr[2], cr[3], 230));
+      scan.fotos[kl ? kl.id : u.sn] = f;                       // la foto de la lente del stock se actualiza
+      scan.cands.push(repeatedCand(u, f, "stock")); continue;
+    }
+    if (scan.cands.some((c) => c.sn === u.sn)) {
+      scan.dup++; const c0 = scan.cands.find((x) => x.sn === u.sn); const cr = CROP[c0.tipo || "phakic"];
+      scan.cands.push(repeatedCand(u, jpegSmall(cropRel(canvas, r.position, cr[0], cr[1], cr[2], cr[3], 230)), "lote")); continue;
+    }
     setProg((idx + (i + 1) / labels.length) / total, `Foto ${idx + 1} de ${total}: leyendo etiqueta ${i + 1} de ${labels.length}…`);
     const pos = r.position;
     const c = { id: u.sn, sn: u.sn, gtin: u.gtin, lote: u.lote, caducidad: u.caducidad, foto: "", tipo: "", talla: null, esfera: u.esferaLote, cilindro: null, eje: null, src: {} };
@@ -1024,7 +1131,7 @@ async function processPhoto(file, idx, total) {
 
 function propagateByGtin(src) {   // cajas con el mismo GTIN son la misma referencia: comparten tipo, talla y refracción
   const by = {};
-  for (const c of scan.cands) if (c.gtin) (by[c.gtin] = by[c.gtin] || []).push(c);
+  for (const c of scan.cands) if (c.gtin && !c.dup) (by[c.gtin] = by[c.gtin] || []).push(c);
   for (const g in by) {
     const grp = by[g]; const ref = (src && src.gtin === g) ? src : grp.find((c) => c.talla != null && c.tipo);
     if (!ref) continue;
@@ -1034,6 +1141,18 @@ function propagateByGtin(src) {   // cajas con el mismo GTIN son la misma refere
     }
   }
 }
+/* Lente repetida: mismo nº de serie que una lente del stock ("stock") o que otra de este escaneo ("lote").
+   Se muestra marcada y NO se añade salvo que se elija «Añadir igualmente». */
+function stockLensBySn(sn) { return allLenses().find((l) => String(l.sn) === String(sn)); }
+function repeatedCand(u, foto, dupOf) {
+  const src = dupOf === "stock" ? stockLensBySn(u.sn) : scan.cands.find((x) => x.sn === u.sn && !x.dup);
+  const c = { id: u.sn, sn: u.sn, gtin: u.gtin || (src && src.gtin) || "", lote: u.lote || (src && src.lote) || "", caducidad: u.caducidad || (src && src.caducidad) || "",
+    foto, tipo: src ? (src.tipo || tipoOf(src)) : "", talla: src ? (src.talla != null ? src.talla : tallaOf(src)) : null,
+    esfera: src ? src.esfera : (u.esferaLote != null ? u.esferaLote : null), cilindro: src ? src.cilindro : null, eje: src ? src.eje : null,
+    src: { tipo: "ref", talla: "ref", esfera: "ref", cilindro: "ref", eje: "ref" }, dup: dupOf, add: false };
+  if (c.tipo === "phakic") { c.cilindro = null; c.eje = null; }
+  return c;
+}
 function setProg(f, t) { $("sc-prog").hidden = false; $("sc-fill").style.width = Math.round(Math.min(1, f) * 100) + "%"; $("sc-ptxt").textContent = t; }
 
 async function handleFiles(files) {
@@ -1042,7 +1161,7 @@ async function handleFiles(files) {
   const list = [...files];
   try {
     for (let i = 0; i < list.length; i++) { scan.photos++; await processPhoto(list[i], i, list.length); propagateByGtin(); renderScan(); }
-    const upd = Object.keys(scan.fotos).filter((id) => !(id in (state.fotos || {})) || state.fotos[id] !== scan.fotos[id]);
+    const upd = Object.keys(scan.fotos).filter((id) => { const c = fotoMem.get(id); return !(c && c.d === scan.fotos[id]) && (state.fotos || {})[id] !== scan.fotos[id]; });
     if (upd.length) { setProg(1, "Actualizando fotos…"); if (await saveFotos(upd.map((id) => ({ id, foto: scan.fotos[id] })))) scan.fotosSaved += upd.length; scan.fotos = {}; }
     setProg(1, scan.cands.length ? "Revisa los datos con la foto de cada etiqueta y pulsa «Añadir al stock»." : "Listo.");
     markScan();
@@ -1056,8 +1175,9 @@ function renderScan() {
   const sum = $("sc-sum"); sum.replaceChildren();
   if (scan.photos) {
     sum.hidden = false;
-    sum.append(el("span", "", `${scan.cands.length} nueva${scan.cands.length === 1 ? "" : "s"}`));
-    if (scan.dup) sum.append(el("span", "dup", `${scan.dup} ya estaba${scan.dup === 1 ? "" : "n"} en la lista`));
+    const nNew = scan.cands.filter((c) => !c.dup).length, nRep = scan.cands.filter((c) => c.dup).length;
+    sum.append(el("span", "", `${nNew} nueva${nNew === 1 ? "" : "s"}`));
+    if (nRep) sum.append(el("span", "rep", `${nRep} repetida${nRep === 1 ? "" : "s"}`));
     if (scan.fotosSaved) sum.append(el("span", "", `${scan.fotosSaved} foto${scan.fotosSaved === 1 ? "" : "s"} actualizada${scan.fotosSaved === 1 ? "" : "s"}`));
     if (scan.bad) sum.append(el("span", "bad", `${scan.bad} foto${scan.bad === 1 ? "" : "s"} sin etiquetas legibles`));
   }
@@ -1068,7 +1188,7 @@ function renderScan() {
     for (const l of scan.log) h.append(el("div", "ometa", l));
     box.append(h);
   }
-  const sinTalla = scan.cands.filter((c) => c.talla == null);
+  const sinTalla = scan.cands.filter((c) => c.talla == null && (!c.dup || c.add));
   if (scan.cands.length > 1 && sinTalla.length && !scan.busy) {   // atajo: misma talla para todas las que no la tienen
     const bar = el("div", "bulk"); bar.append(el("span", "", `${sinTalla.length} sin talla:`));
     const bs = el("select"); bs.append(new Option("Elige talla…", "")); TALLAS.forEach((t) => bs.append(new Option(fmtT(t), String(t))));
@@ -1082,6 +1202,21 @@ function renderScan() {
     const x = el("button", "x", "Quitar"); x.type = "button"; x.addEventListener("click", () => { scan.cands.splice(i, 1); renderScan(); });
     h.append(t, x); d.append(h);
     const im = el("img"); im.src = c.foto; im.alt = "Etiqueta SN " + c.sn; d.append(im);
+    if (c.dup) {
+      d.classList.add("isdup"); if (!c.add) d.classList.add("off");
+      const ban = el("div", "dupban");
+      const src = c.dup === "stock" ? stockLensBySn(c.sn) : null;
+      ban.append(el("b", "", "⚠ Lente repetida"), document.createTextNode(c.dup === "stock"
+        ? ` · Este nº de serie ya está en el stock${src ? ` (${src.modelo} ${title(src)})` : ""}${src && state.res[src.id] ? " · reservada" : ""}.`
+        : " · Este nº de serie sale más de una vez en estas fotos."));
+      const tg = el("div", "duptg");
+      const no = el("button", "btn " + (c.add ? "btn-light" : "btn-main"), "No añadir"); no.type = "button";
+      const yes = el("button", "btn " + (c.add ? "btn-danger" : "btn-light"), "Añadir igualmente"); yes.type = "button";
+      no.addEventListener("click", () => { c.add = false; renderScan(); });
+      yes.addEventListener("click", () => { c.add = true; renderScan(); });
+      tg.append(no, yes); ban.append(tg); d.append(ban);
+      if (!c.add) { box.append(d); return; }
+    }
     const f = el("div", "fields");
     const mk = (k, label, node) => { const l = el("label", fieldCls(c, k)); l.append(document.createTextNode(label), node); f.append(l); };
     const st = el("select"); st.append(new Option("Elige…", "")); st.append(new Option("Tórica", "toric")); st.append(new Option("No tórica", "phakic")); st.value = c.tipo || "";
@@ -1106,10 +1241,12 @@ function renderScan() {
     box.append(d);
   });
   const okLens = (c) => c.tipo && c.talla != null && c.esfera != null && (c.tipo === "phakic" || (c.cilindro != null && c.eje != null));
-  const ready = scan.cands.length && scan.cands.every(okLens);
-  $("sc-add").hidden = !scan.cands.length;
-  $("sc-add").disabled = !ready || scan.busy;
-  $("sc-add").textContent = scan.cands.length ? `Añadir ${scan.cands.length} lente${scan.cands.length === 1 ? "" : "s"} al stock` : "Añadir al stock";
+  const incl = scan.cands.filter((c) => !c.dup || c.add);
+  const faltan = incl.filter((c) => !okLens(c)).length;
+  $("sc-add").hidden = !incl.length;
+  $("sc-add").disabled = !incl.length || !!faltan || scan.busy;
+  $("sc-add").textContent = incl.length ? `Añadir ${incl.length} lente${incl.length === 1 ? "" : "s"} al stock` : "Añadir al stock";
+  $("sc-err").textContent = faltan && !scan.busy ? `Faltan datos en ${faltan} lente${faltan === 1 ? "" : "s"} (campos en naranja).` : ($("sc-err").dataset.keep ? $("sc-err").textContent : "");
 }
 
 function openScan() {
@@ -1119,12 +1256,12 @@ function openScan() {
   zx().catch(() => {}); // precarga
 }
 async function addScanned() {
-  const nuevas = scan.cands.map((c) => ({ id: c.sn, sn: c.sn, gtin: c.gtin, modelo: modelCode(c.tipo, c.talla), tipo: c.tipo, esfera: c.esfera, cilindro: c.tipo === "phakic" ? null : c.cilindro, eje: c.tipo === "phakic" ? null : c.eje, lote: c.lote, caducidad: c.caducidad, foto: c.foto, revisar: "" }));
+  const nuevas = scan.cands.filter((c) => !c.dup || c.add).map((c) => ({ id: c.dup ? c.sn + "-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5) : c.sn, sn: c.sn, gtin: c.gtin, modelo: modelCode(c.tipo, c.talla), tipo: c.tipo, esfera: c.esfera, cilindro: c.tipo === "phakic" ? null : c.cilindro, eje: c.tipo === "phakic" ? null : c.eje, lote: c.lote, caducidad: c.caducidad, foto: c.foto, revisar: "" }));
   $("sc-add").disabled = true; $("sc-add").textContent = "Guardando…";
   nuevas.forEach((l) => { delete state.fotos[String(l.id)]; });
   const ok = await saveLenses(nuevas);
   if (!ok) { $("sc-err").textContent = "No se han podido guardar. Revisa la conexión y vuelve a intentarlo."; renderScan(); return; }
-  const n = nuevas.length; scan.cands = []; closeAll();
+  const n = nuevas.length; scan.cands = []; scan.busy = false; closeAll();
   showToast(`${n} lente${n === 1 ? "" : "s"} añadida${n === 1 ? "" : "s"} al stock`);
 }
 
@@ -1230,7 +1367,7 @@ setInterval(() => { if (!document.hidden && API) load(); }, 20000);
 
 state.page = location.hash === "#reservadas" ? "reservadas" : "disponibles";
 render();
-load();
+idb.all().then((rows) => { for (const [k, v] of rows) if (v && v.d) fotoMem.set(String(k), v); render(); }).catch(() => {}).finally(load);
 </script>
 </body>
 </html>
