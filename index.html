@@ -58,6 +58,8 @@ a:focus-visible, button:focus-visible, select:focus-visible, input:focus-visible
 main { max-width: 660px; margin: 0 auto; padding: 14px 12px 110px; display: flex; flex-direction: column; gap: 12px; }
 .daypill { align-self: center; background: var(--tint); color: var(--green) !important; font-weight: 500; color: var(--muted); font-size: 12.5px; padding: 5px 12px; border-radius: 8px; box-shadow: 0 1px .5px rgba(11,20,26,.13); text-align: center; }
 .note .btn { margin-top: 6px; }
+.loadb .empty::before { content: ""; display: inline-block; width: 14px; height: 14px; margin-right: 8px; vertical-align: -2px; border: 2px solid #9fd9dd; border-top-color: #149aa3; border-radius: 50%; animation: gira 0.8s linear infinite; }
+@keyframes gira { to { transform: rotate(360deg); } }
 .note[data-kind="local"] { background: #fdecea; color: #a12622; font-weight: 600; }
 .note { align-self: center; background: #ffeecd; color: #54656f; font-size: 13px; padding: 8px 12px; border-radius: 8px; text-align: center; max-width: 94%; }
 .bubble { background: var(--mine); border: 1px solid var(--line); border-radius: 14px 2px 14px 14px; padding: 10px 10px 6px; position: relative; box-shadow: 0 1px .5px rgba(11,20,26,.13); align-self: flex-end; width: min(100%, 580px); }
@@ -297,7 +299,7 @@ window.CONFIG = {
       <div id="reslist" style="display:flex;flex-direction:column;gap:12px"></div>
     </div>
   </section>
-  <div class="ver" id="ver">Versión 02/12/2026 (6) · vista de ordenador a pantalla completa</div>
+  <div class="ver" id="ver">Versión 02/12/2026 (7) · stock actualizado al abrir</div>
 </main>
 
 <div class="scrim" id="scrim"></div>
@@ -518,11 +520,17 @@ function render() {
   $("xls-res").disabled = !reserved.length; $("xls-disp").disabled = !avail.length;
   const ls = $("lastscan"); ls.replaceChildren(el("span", "", "Último escaneo"), document.createElement("br"),
     el("b", "", state.lastScan ? new Date(state.lastScan).toLocaleString("es-ES", { day: "2-digit", month: "2-digit", year: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—"));
-  $("hsub").textContent = state.loaded ? `${avail.length} disponibles · ${reserved.length} reservadas` : "Cargando…";
+  $("hsub").textContent = state.loaded ? `${avail.length} disponibles · ${reserved.length} reservadas` + (state.fromCache ? " · actualizando…" : "") : "Cargando el stock…";
   const onDisp = state.page === "disponibles";
   $("page-disp").hidden = !onDisp; $("page-res").hidden = onDisp;
   $("nav-disp").setAttribute("aria-current", onDisp ? "page" : "false");
   $("nav-res").setAttribute("aria-current", onDisp ? "false" : "page");
+  if (API && !state.loaded) {   // hasta que responde la hoja no se enseña una lista incompleta
+    $("n-disp").textContent = "…"; $("n-res").textContent = "…";
+    const wait = () => { const b = el("section", "bubble loadb"); b.append(el("div", "empty", state.fails ? "No se puede conectar con el stock. Reintentando…" : "Cargando el stock actualizado…")); return b; };
+    $("polls").replaceChildren(wait()); $("reslist").replaceChildren(wait());
+    return;
+  }
 
   // Disponibles
   const polls = $("polls"); polls.replaceChildren();
@@ -694,10 +702,25 @@ async function load() {
   try {
     const j = await (await fetch(API, { cache: "no-store" })).json();
     if (!j.ok) throw new Error(j.error);
-    applyServer(j); state.loaded = true;
+    applyServer(j); state.loaded = true; state.fromCache = false; state.fails = 0;
+    guardarCache(j);
     if ($("status").dataset.kind === "net") showStatus("");
     render(); offerLocalUpload();
-  } catch (e) { showStatus("No se puede conectar con el stock. Revisa la conexión.", "net"); }
+  } catch (e) {
+    state.fails = (state.fails || 0) + 1;
+    if (!state.loaded || state.fails > 1) showStatus("No se puede conectar con el stock. Revisa la conexión.", "net");
+    if (state.fails < 4) setTimeout(load, 2500 * state.fails);   // reintento rápido (el servidor tarda a veces en despertar)
+    render();
+  }
+}
+/* Copia del último stock recibido (sin fotos): al abrir la página se ve al momento el stock real
+   y se actualiza en cuanto responde la hoja. */
+const KEY_C = "stock-eyecryl-bcn-cache";
+function guardarCache(j) {
+  try { localStorage.setItem(KEY_C, JSON.stringify({ t: Date.now(), reservas: j.reservas, lentes: j.lentes, eliminadas: j.eliminadas, fv: j.fv, ultimoEscaneo: j.ultimoEscaneo })); } catch (e) {}
+}
+function leerCache() {
+  try { const c = JSON.parse(localStorage.getItem(KEY_C) || "null"); if (c && c.lentes) { applyServer(c); state.loaded = true; state.fromCache = true; } } catch (e) {}
 }
 async function fetchEstado() {
   const j = await (await fetch(API + (API.includes("?") ? "&" : "?") + "t=" + Date.now(), { cache: "no-store" })).json();
@@ -1547,7 +1570,10 @@ async function offerLocalUpload() {
     else { b.disabled = false; b.textContent = "Reintentar"; }
   });
 }
+if (API) leerCache();
+render();
 idb.all().then((rows) => { for (const [k, v] of rows) if (v && v.d) fotoMem.set(String(k), v); render(); }).catch(() => {}).finally(load);
+document.addEventListener("visibilitychange", () => { if (!document.hidden && API) load(); });   // al volver a la pestaña o abrirla desde WhatsApp
 </script>
 </body>
 </html>
