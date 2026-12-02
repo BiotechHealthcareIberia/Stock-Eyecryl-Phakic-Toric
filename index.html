@@ -57,6 +57,8 @@ a:focus-visible, button:focus-visible, select:focus-visible, input:focus-visible
 
 main { max-width: 660px; margin: 0 auto; padding: 14px 12px 110px; display: flex; flex-direction: column; gap: 12px; }
 .daypill { align-self: center; background: var(--tint); color: var(--green) !important; font-weight: 500; color: var(--muted); font-size: 12.5px; padding: 5px 12px; border-radius: 8px; box-shadow: 0 1px .5px rgba(11,20,26,.13); text-align: center; }
+.note .btn { margin-top: 6px; }
+.note[data-kind="local"] { background: #fdecea; color: #a12622; font-weight: 600; }
 .note { align-self: center; background: #ffeecd; color: #54656f; font-size: 13px; padding: 8px 12px; border-radius: 8px; text-align: center; max-width: 94%; }
 .bubble { background: var(--mine); border: 1px solid var(--line); border-radius: 14px 2px 14px 14px; padding: 10px 10px 6px; position: relative; box-shadow: 0 1px .5px rgba(11,20,26,.13); align-self: flex-end; width: min(100%, 580px); }
 .bubble::after { content: ""; position: absolute; right: -8px; top: -1px; border-left: 8px solid var(--mine); border-bottom: 10px solid transparent; }
@@ -208,7 +210,7 @@ button, select, input, label { touch-action: manipulation; }
                      la hoja de Google (pega la URL de Apps Script, acaba en /exec).
    ===================================================================== */
 window.CONFIG = {
-  API_URL: "",
+  API_URL: "https://script.google.com/macros/s/AKfycbxJQ61WGUaxpPp9nLXa7aOOyTY23mG-lSNNKAOhGkfJpRBgPB-RvzHyUDxQFtMgQeY8vQ/exec",
   PERSONAS: ["Karmen Lavín", "Vanessa García", "Ly García", "Juan Pérez-Lazac", "Arturo Corroto"],
   ALMACEN: "Barcelona",
   /* Escáner: déjalo así (usa las librerías de jsDelivr). */
@@ -274,7 +276,7 @@ window.CONFIG = {
       <div id="reslist" style="display:flex;flex-direction:column;gap:12px"></div>
     </div>
   </section>
-  <div class="ver" id="ver">Versión 02/12/2026 (3) · fotos guardadas sin límite de espacio</div>
+  <div class="ver" id="ver">Versión 02/12/2026 (5) · conectada a la hoja compartida</div>
 </main>
 
 <div class="scrim" id="scrim"></div>
@@ -635,7 +637,7 @@ async function loadLocal() {
     for (const l of lenses) if (l.foto && !state.fotos[String(l.id)]) state.fotos[String(l.id)] = l.foto;
     Object.assign(state.fotos, oldF);
   }
-  state.extra = lenses; state.loaded = true; render();
+  state.extra = lenses; state.loaded = true; render(); localNotice();
   try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
 }
 async function saveFotos(list) {
@@ -673,7 +675,7 @@ async function load() {
     if (!j.ok) throw new Error(j.error);
     applyServer(j); state.loaded = true;
     if ($("status").dataset.kind === "net") showStatus("");
-    render();
+    render(); offerLocalUpload();
   } catch (e) { showStatus("No se puede conectar con el stock. Revisa la conexión.", "net"); }
 }
 async function fetchEstado() {
@@ -868,7 +870,7 @@ const TESS_DEFAULT = {
   langPath: "https://cdn.jsdelivr.net/npm/@tesseract.js-data/eng@1.0.0/4.0.0_best_int"
 };
 const CROP = { toric: [-6.6, -1.4, 3.3, 2.15], phakic: [-6.6, -1.45, 4.15, 2.25] };   // recorte de la etiqueta según el tipo
-const scan = { cands: [], dup: 0, bad: 0, photos: 0, busy: false, ocr: null, zxReady: null, log: [], fotos: {}, fotosSaved: 0, saving: false };
+const scan = { cands: [], dup: 0, bad: 0, photos: 0, busy: false, ocr: null, zxReady: null, log: [], fotos: {}, fotosSaved: 0, saving: false, seq: 0, rt: null };
 
 function loadScript(src) {
   return new Promise((ok, ko) => { const s = document.createElement("script"); s.src = src; s.onload = ok; s.onerror = () => ko(new Error("No se pudo cargar " + src)); document.head.append(s); });
@@ -1254,7 +1256,9 @@ async function handleFiles(files) {
 }
 
 function fieldCls(c, k) { return c[k] == null || c[k] === "" || c.src[k] === "dudoso" ? "chk" : "auto"; }
+function scanLater() { clearTimeout(scan.rt); scan.rt = setTimeout(renderScan, 350); }
 function renderScan() {
+  clearTimeout(scan.rt);
   const sum = $("sc-sum"); sum.replaceChildren();
   if (scan.photos) {
     sum.hidden = false;
@@ -1280,7 +1284,8 @@ function renderScan() {
     bar.append(bs, bb); box.append(bar);
   }
   scan.cands.forEach((c, i) => {
-    const d = el("div", "cand");
+    if (!c.key) c.key = "k" + (++scan.seq);
+    const d = el("div", "cand"); d.dataset.k = c.key;
     const h = el("div", "chead"); const t = el("div"); t.append(el("b", "", "SN " + c.sn), document.createTextNode(` · Lote ${c.lote || "—"} · Cad. ${c.caducidad || "—"}`));
     const x = el("button", "x", "Quitar"); x.type = "button"; x.addEventListener("click", () => { scan.cands.splice(i, 1); renderScan(); });
     h.append(t, x); d.append(h);
@@ -1293,23 +1298,22 @@ function renderScan() {
         ? ` · Este nº de serie ya está en el stock${src ? ` (${src.modelo} ${title(src)})` : ""}${src && state.res[src.id] ? " · reservada" : ""}.`
         : " · Este nº de serie sale más de una vez en estas fotos."));
       const tg = el("div", "duptg");
-      const no = el("button", "btn " + (c.add ? "btn-light" : "btn-main"), "No añadir"); no.type = "button";
-      const yes = el("button", "btn " + (c.add ? "btn-danger" : "btn-light"), "Añadir igualmente"); yes.type = "button";
-      no.addEventListener("click", () => { c.add = false; renderScan(); });
-      yes.addEventListener("click", () => { c.add = true; renderScan(); });
+      const no = el("button", "btn " + (c.add ? "btn-light" : "btn-main"), (c.add ? "" : "✓ ") + "No añadir"); no.type = "button";
+      const yes = el("button", "btn " + (c.add ? "btn-danger" : "btn-light"), (c.add ? "✓ " : "") + "Añadir igualmente"); yes.type = "button";
+      no.dataset.dup = "0"; yes.dataset.dup = "1"; no.dataset.k = yes.dataset.k = c.key;
       tg.append(no, yes); ban.append(tg); d.append(ban);
       if (!c.add) { box.append(d); return; }
     }
     const f = el("div", "fields");
     const mk = (k, label, node) => { const l = el("label", fieldCls(c, k)); l.append(document.createTextNode(label), node); f.append(l); };
     const st = el("select"); st.append(new Option("Elige…", "")); st.append(new Option("Tórica", "toric")); st.append(new Option("No tórica", "phakic")); st.value = c.tipo || "";
-    st.addEventListener("change", () => { c.tipo = st.value; c.src.tipo = "manual"; if (c.tipo === "phakic") { c.cilindro = null; c.eje = null; } propagateByGtin(c); renderScan(); });
+    st.addEventListener("change", () => { c.tipo = st.value; c.src.tipo = "manual"; if (c.tipo === "phakic") { c.cilindro = null; c.eje = null; } propagateByGtin(c); scanLater(); });
     mk("tipo", "Tipo", st);
     const sz = el("select"); sz.append(new Option("Elige…", "")); TALLAS.forEach((tl) => sz.append(new Option(fmtT(tl), String(tl)))); sz.value = c.talla == null ? "" : String(c.talla);
-    sz.addEventListener("change", () => { c.talla = sz.value ? Number(sz.value) : null; c.src.talla = "manual"; propagateByGtin(c); renderScan(); });
+    sz.addEventListener("change", () => { c.talla = sz.value ? Number(sz.value) : null; c.src.talla = "manual"; propagateByGtin(c); scanLater(); });
     mk("talla", "Talla", sz);
     const num = (k, ph) => { const n = el("input"); n.type = "text"; n.inputMode = "decimal"; n.placeholder = ph; n.value = c[k] == null ? "" : (k === "esfera" && c[k] > 0 ? "+" : "") + String(c[k]).replace(".", ",");
-      n.addEventListener("change", () => { const v = parseFloat(n.value.replace(",", ".").replace("−", "-")); c[k] = isNaN(v) ? null : v; c.src[k] = "manual"; renderScan(); }); return n; };
+      n.addEventListener("change", () => { const v = parseFloat(n.value.replace(",", ".").replace("−", "-")); c[k] = isNaN(v) ? null : v; c.src[k] = "manual"; scanLater(); }); return n; };
     mk("esfera", "Esfera (D)", num("esfera", "+7,5 / -7,5"));
     if (c.tipo !== "phakic") {
       mk("cilindro", "Cilindro (D)", num("cilindro", "2,50"));
@@ -1476,6 +1480,52 @@ setInterval(() => { if (!document.hidden && API) load(); }, 20000);
 
 state.page = location.hash === "#reservadas" ? "reservadas" : "disponibles";
 render();
+/* Botones «No añadir» / «Añadir igualmente»: un único escuchador en la lista (que nunca se
+   rehace), con respuesta inmediata en pantalla. Funciona aunque la lista se haya redibujado. */
+(function () {
+  const list = $("scan-list"); let last = 0;
+  const act = (ev) => {
+    const b = ev.target.closest && ev.target.closest("button[data-dup]"); if (!b) return;
+    ev.preventDefault();
+    const now = Date.now(); if (now - last < 400) return; last = now;   // touchend + click = un solo toque
+    const c = scan.cands.find((x) => x.key === b.dataset.k); if (!c) return;
+    c.add = b.dataset.dup === "1";
+    renderScan();
+    const card = list.querySelector(`.cand[data-k="${c.key}"]`); if (card && c.add) card.scrollIntoView({ block: "nearest" });
+  };
+  let t0 = null;
+  list.addEventListener("touchstart", (ev) => { const t = ev.touches[0]; t0 = t ? { x: t.clientX, y: t.clientY } : null; }, { passive: true });
+  list.addEventListener("touchend", (ev) => {      // solo si fue un toque, no un desplazamiento
+    const t = ev.changedTouches[0];
+    if (t0 && t && Math.abs(t.clientX - t0.x) < 12 && Math.abs(t.clientY - t0.y) < 12) act(ev);
+  }, { passive: false });
+  list.addEventListener("click", act);
+})();
+
+/* Sin hoja de Google configurada los datos solo viven en este navegador: se avisa claramente. */
+function localNotice() {
+  if (!API) showStatus("⚠ Esta página no está conectada a la hoja de Google: lo que escanees o reserves solo se guarda en este móvil y en este navegador. Tus compañeros y el ordenador no lo ven.", "local");
+}
+/* Al conectar la hoja: las lentes que se escanearon antes solo en este móvil se pueden subir. */
+let ofrecidoSubir = false;
+async function offerLocalUpload() {
+  if (!API || ofrecidoSubir || !state.loaded) return;
+  ofrecidoSubir = true;
+  const loc = readLocalLenses(); if (!loc.length) return;
+  const have = new Set((state.extra || []).map((l) => String(l.id)));
+  const pend = loc.filter((l) => !have.has(String(l.id)) && !state.deleted.has(String(l.id)));
+  if (!pend.length) return;
+  const st = $("status"); st.replaceChildren(); st.hidden = false; st.dataset.kind = "subir";
+  st.append(document.createTextNode(`Este móvil tiene ${pend.length} lente${pend.length === 1 ? "" : "s"} escaneada${pend.length === 1 ? "" : "s"} que aún no están en la hoja compartida. `));
+  const b = el("button", "btn btn-main", "Subirlas ahora"); b.type = "button"; st.append(b);
+  b.addEventListener("click", async () => {
+    b.disabled = true;
+    const withFoto = pend.map((l) => { const m = fotoMem.get(LF + String(l.id)); return Object.assign({}, l, { foto: l.foto || (m && m.d) || "" }); });
+    const r = await saveLenses(withFoto, (t) => { b.textContent = t; });
+    if (r && r.ok) { showStatus(""); showToast(`${pend.length} lentes subidas a la hoja compartida`); }
+    else { b.disabled = false; b.textContent = "Reintentar"; }
+  });
+}
 idb.all().then((rows) => { for (const [k, v] of rows) if (v && v.d) fotoMem.set(String(k), v); render(); }).catch(() => {}).finally(load);
 </script>
 </body>
