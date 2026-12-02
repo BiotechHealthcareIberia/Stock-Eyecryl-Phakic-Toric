@@ -89,7 +89,11 @@ main { max-width: 660px; margin: 0 auto; padding: 14px 12px 110px; display: flex
 .racts { display: flex; gap: 8px; justify-content: flex-end; padding-top: 8px; flex-wrap: wrap; }
 .time { color: var(--muted); font-size: 11.5px; text-align: right; padding-top: 4px; }
 
-.btn { border: 0; border-radius: 18px; padding: 9px 15px; font: inherit; font-weight: 600; font-size: 14px; cursor: pointer; }
+.btn { border: 0; border-radius: 18px; padding: 9px 15px; font: inherit; font-weight: 600; font-size: 14px; cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+.btn:disabled { opacity: .5; cursor: default; }
+button, select, input, label { touch-action: manipulation; }
+.cand.need { box-shadow: 0 0 0 2px #e8912d; }
+#sc-err:not(:empty) { background: #fdecea; color: #a12622; border-radius: 10px; padding: 10px 12px; font-weight: 600; }
 .btn-ghost { background: var(--tint); color: var(--green); }
 .btn-main { background: var(--green); color: #fff; }
 .btn-light { background: #f0f2f5; color: var(--ink); }
@@ -270,7 +274,7 @@ window.CONFIG = {
       <div id="reslist" style="display:flex;flex-direction:column;gap:12px"></div>
     </div>
   </section>
-  <div class="ver" id="ver">Versión 02/12/2026 · escaneo por zonas, repetidas y fotos rápidas</div>
+  <div class="ver" id="ver">Versión 02/12/2026 (2) · guardado por tandas con reintentos</div>
 </main>
 
 <div class="scrim" id="scrim"></div>
@@ -571,7 +575,7 @@ function openSheet(l) {
   setTimeout(() => $("sh-doc").focus(), 60);
 }
 function show(id) { $("scrim").classList.add("on"); ["sheet", "done", "scan"].forEach((x) => $(x).classList.toggle("on", x === id)); }
-function closeAll() { if (scan.busy) return; $("scrim").classList.remove("on"); ["sheet", "done", "scan"].forEach((x) => $(x).classList.remove("on")); pending = null; }
+function closeAll() { if (scan.busy || scan.saving) return; $("scrim").classList.remove("on"); ["sheet", "done", "scan"].forEach((x) => $(x).classList.remove("on")); pending = null; }
 
 async function reserve() {
   if (!pending) return;
@@ -621,7 +625,8 @@ function applyServer(j) {
   if (j.eliminadas) state.deleted = new Set(j.eliminadas.map(String));
   if (j.ultimoEscaneo != null) state.lastScan = Number(j.ultimoEscaneo) || 0;
   if (j.fv) state.fv = j.fv;
-  if (j.fotos && !j.fv) state.fotos = j.fotos;     // servidor antiguo (sin versiones de foto)
+  if (j.fotos && !j.fv) { state.fotos = j.fotos; state.oldServer = true; showStatus("Falta publicar la nueva versión del Code.gs (Implementar → Gestionar implementaciones → ✏️ → Nueva versión). Hasta entonces guardar puede fallar.", "gs"); }
+  else if (j.fv && state.oldServer) { state.oldServer = false; if ($("status").dataset.kind === "gs") showStatus(""); }
 }
 async function post(body) {
   const resp = await fetch(API, { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify(body) });
@@ -642,20 +647,65 @@ async function load() {
     render();
   } catch (e) { showStatus("No se puede conectar con el stock. Revisa la conexión.", "net"); }
 }
-async function saveLenses(nuevas) {
+async function fetchEstado() {
+  const j = await (await fetch(API + (API.includes("?") ? "&" : "?") + "t=" + Date.now(), { cache: "no-store" })).json();
+  if (!j.ok) throw new Error(j.error || "estado");
+  applyServer(j); state.loaded = true; return j;
+}
+// Envío con tiempo límite y reintentos (añadir y fotos no duplican nada si se repiten)
+async function postRetry(body, tries) {
+  let last;
+  for (let k = 0; k < (tries || 3); k++) {
+    try {
+      const ctl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const tm = ctl ? setTimeout(() => ctl.abort(), 90000) : null;
+      try {
+        const resp = await fetch(API, { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify(body), signal: ctl ? ctl.signal : undefined });
+        const txt = await resp.text(); let j;
+        try { j = JSON.parse(txt); } catch (e) { throw new Error("respuesta no válida del servidor"); }
+        if (!j.ok) throw new Error(j.error || "el servidor no lo ha aceptado");
+        applyServer(j); return j;
+      } finally { if (tm) clearTimeout(tm); }
+    } catch (e) { last = e; await new Promise((r) => setTimeout(r, 1500 * (k + 1))); }
+  }
+  throw last;
+}
+async function saveLenses(nuevas, onProg) {
   if (!API) {
     const cur = readLocalLenses(); const ids = new Set(cur.map((l) => String(l.id)));
     const merged = cur.concat(nuevas.filter((l) => !ids.has(String(l.id))));
-    try { localStorage.setItem(KEY_L, JSON.stringify(merged)); } catch (e) { return false; }
+    try { localStorage.setItem(KEY_L, JSON.stringify(merged)); } catch (e) { return { ok: false, err: new Error("el navegador no tiene espacio") }; }
     nuevas.forEach((l) => state.deleted.delete(String(l.id))); store.set(KEY_D, JSON.stringify([...state.deleted]));
-    state.extra = merged; render(); return true;
+    state.extra = merged; render(); return { ok: true };
   }
   state.busy++;
+  const prog = onProg || (() => {});
+  const enStock = () => new Set((state.extra || []).map((l) => String(l.id)));
   try {
-    const j = await post({ action: "añadir", lentes: nuevas });
-    nuevas.forEach((l) => { const v = state.fv[String(l.id)]; if (v && l.foto) rememberFoto(l.id, v, l.foto); });
-    render(); return !!j.ok;
-  } catch (e) { return false; } finally { state.busy--; }
+    // 1) datos (sin fotos, envíos pequeños)
+    const T = 8;
+    for (let i = 0; i < nuevas.length; i += T) {
+      const lote = nuevas.slice(i, i + T);
+      prog(`Guardando lentes ${Math.min(i + T, nuevas.length)} de ${nuevas.length}…`);
+      try { await postRetry({ action: "añadir", lentes: lote.map((l) => Object.assign({}, l, { foto: "" })) }); }
+      catch (e) {
+        // puede que se haya guardado aunque la respuesta no llegara: se comprueba
+        try { await fetchEstado(); } catch (e2) {}
+        const have = enStock();
+        if (!lote.every((l) => have.has(String(l.id)))) return { ok: false, err: e, guardadas: nuevas.slice(0, i).length };
+      }
+    }
+    // 2) fotos de las cajas, de 3 en 3 (si alguna falla, la lente queda guardada igualmente)
+    const conFoto = nuevas.filter((l) => l.foto); let fotoFail = 0;
+    for (let i = 0; i < conFoto.length; i += 3) {
+      const lote = conFoto.slice(i, i + 3);
+      prog(`Subiendo fotos ${Math.min(i + 3, conFoto.length)} de ${conFoto.length}…`);
+      try { await postRetry({ action: "fotos", fotos: lote.map((l) => ({ id: l.id, foto: l.foto })) }, 2); }
+      catch (e) { fotoFail += lote.length; }
+    }
+    nuevas.forEach((l) => { const v = state.fv[String(l.id)]; if (v && l.foto) rememberFoto(l.id, v, l.foto); else if (l.foto) state.fotos[String(l.id)] = l.foto; });
+    render(); return { ok: true, fotoFail };
+  } catch (e) { return { ok: false, err: e, guardadas: 0 }; } finally { state.busy--; }
 }
 
 async function deleteLens(id) {
@@ -785,7 +835,7 @@ const TESS_DEFAULT = {
   langPath: "https://cdn.jsdelivr.net/npm/@tesseract.js-data/eng@1.0.0/4.0.0_best_int"
 };
 const CROP = { toric: [-6.6, -1.4, 3.3, 2.15], phakic: [-6.6, -1.45, 4.15, 2.25] };   // recorte de la etiqueta según el tipo
-const scan = { cands: [], dup: 0, bad: 0, photos: 0, busy: false, ocr: null, zxReady: null, log: [], fotos: {}, fotosSaved: 0 };
+const scan = { cands: [], dup: 0, bad: 0, photos: 0, busy: false, ocr: null, zxReady: null, log: [], fotos: {}, fotosSaved: 0, saving: false };
 
 function loadScript(src) {
   return new Promise((ok, ko) => { const s = document.createElement("script"); s.src = src; s.onload = ok; s.onerror = () => ko(new Error("No se pudo cargar " + src)); document.head.append(s); });
@@ -1157,7 +1207,7 @@ function setProg(f, t) { $("sc-prog").hidden = false; $("sc-fill").style.width =
 
 async function handleFiles(files) {
   if (!files || !files.length || scan.busy) return;
-  scan.busy = true; $("sc-err").textContent = ""; $("sc-tips").hidden = true;
+  scan.busy = true; scanErr(""); $("sc-tips").hidden = true;
   const list = [...files];
   try {
     for (let i = 0; i < list.length; i++) { scan.photos++; await processPhoto(list[i], i, list.length); propagateByGtin(); renderScan(); }
@@ -1236,6 +1286,7 @@ function renderScan() {
     const need = c.tipo === "phakic" ? ["tipo", "talla", "esfera"] : ["tipo", "talla", "esfera", "cilindro", "eje"];
     const missing = need.filter((k) => c[k] == null || c[k] === "");
     const doubt = ["eje", "cilindro", "talla"].filter((k) => c.src[k] === "dudoso");
+    if (missing.length) d.classList.add("need");
     if (missing.length || doubt.length) d.append(el("div", "hint", "Mira la foto y completa o corrige los campos en naranja."));
     else d.append(el("div", "ok", "Datos completos. Compruébalos con la foto."));
     box.append(d);
@@ -1244,25 +1295,50 @@ function renderScan() {
   const incl = scan.cands.filter((c) => !c.dup || c.add);
   const faltan = incl.filter((c) => !okLens(c)).length;
   $("sc-add").hidden = !incl.length;
-  $("sc-add").disabled = !incl.length || !!faltan || scan.busy;
-  $("sc-add").textContent = incl.length ? `Añadir ${incl.length} lente${incl.length === 1 ? "" : "s"} al stock` : "Añadir al stock";
-  $("sc-err").textContent = faltan && !scan.busy ? `Faltan datos en ${faltan} lente${faltan === 1 ? "" : "s"} (campos en naranja).` : ($("sc-err").dataset.keep ? $("sc-err").textContent : "");
+  if (!scan.saving) {
+    $("sc-add").disabled = !incl.length || scan.busy;
+    $("sc-add").textContent = incl.length ? `Añadir ${incl.length} lente${incl.length === 1 ? "" : "s"} al stock` : "Añadir al stock";
+  }
+  const er = $("sc-err");
+  if (faltan && !scan.busy) { er.dataset.keep = ""; er.textContent = `Faltan datos en ${faltan} lente${faltan === 1 ? "" : "s"}: completa los campos en naranja (marcadas con borde naranja).`; }
+  else if (!er.dataset.keep) er.textContent = "";
 }
 
 function openScan() {
   scan.cands = []; scan.dup = 0; scan.bad = 0; scan.photos = 0; scan.log = []; scan.fotos = {}; scan.fotosSaved = 0;
-  $("sc-prog").hidden = true; $("sc-sum").hidden = true; $("sc-tips").hidden = false; $("sc-err").textContent = "";
+  $("sc-prog").hidden = true; $("sc-sum").hidden = true; $("sc-tips").hidden = false; scanErr("");
   renderScan(); show("scan");
   zx().catch(() => {}); // precarga
 }
+function scanErr(t) { const e = $("sc-err"); e.dataset.keep = t ? "1" : ""; e.textContent = t || ""; }
 async function addScanned() {
-  const nuevas = scan.cands.filter((c) => !c.dup || c.add).map((c) => ({ id: c.dup ? c.sn + "-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5) : c.sn, sn: c.sn, gtin: c.gtin, modelo: modelCode(c.tipo, c.talla), tipo: c.tipo, esfera: c.esfera, cilindro: c.tipo === "phakic" ? null : c.cilindro, eje: c.tipo === "phakic" ? null : c.eje, lote: c.lote, caducidad: c.caducidad, foto: c.foto, revisar: "" }));
-  $("sc-add").disabled = true; $("sc-add").textContent = "Guardando…";
-  nuevas.forEach((l) => { delete state.fotos[String(l.id)]; });
-  const ok = await saveLenses(nuevas);
-  if (!ok) { $("sc-err").textContent = "No se han podido guardar. Revisa la conexión y vuelve a intentarlo."; renderScan(); return; }
-  const n = nuevas.length; scan.cands = []; scan.busy = false; closeAll();
-  showToast(`${n} lente${n === 1 ? "" : "s"} añadida${n === 1 ? "" : "s"} al stock`);
+  if (scan.saving || scan.busy) return;
+  const btn = $("sc-add");
+  const okLens = (c) => c.tipo && c.talla != null && c.esfera != null && (c.tipo === "phakic" || (c.cilindro != null && c.eje != null));
+  const incl = scan.cands.filter((c) => !c.dup || c.add);
+  const mal = incl.filter((c) => !okLens(c));
+  if (mal.length) {           // se indica qué falta y se lleva a la primera lente incompleta
+    scanErr(""); renderScan();
+    const first = document.querySelector("#scan-list .cand.need");
+    if (first) first.scrollIntoView({ behavior: "smooth", block: "center" });
+    return;
+  }
+  let nuevas;
+  try {
+    nuevas = incl.map((c) => ({ id: c.dup ? c.sn + "-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5) : String(c.sn), sn: String(c.sn), gtin: c.gtin || "", modelo: modelCode(c.tipo, c.talla), tipo: c.tipo, esfera: c.esfera, cilindro: c.tipo === "phakic" ? null : c.cilindro, eje: c.tipo === "phakic" ? null : c.eje, lote: c.lote || "", caducidad: c.caducidad || "", foto: c.foto || "", revisar: "" }));
+  } catch (e) { scanErr("No se han podido preparar los datos (" + e.message + ")."); renderScan(); return; }
+  scan.saving = true; scanErr(""); btn.disabled = true; btn.textContent = "Guardando…";
+  let r;
+  try { r = await saveLenses(nuevas, (t) => { btn.textContent = t; }); }
+  catch (e) { r = { ok: false, err: e }; }
+  scan.saving = false;
+  if (!r || !r.ok) {
+    const why = r && r.err && r.err.message ? ` (${r.err.message})` : "";
+    scanErr(`No se han podido guardar${why}. Comprueba la conexión y pulsa otra vez «Añadir»: las que ya se hayan guardado no se duplican.`);
+    renderScan(); $("sc-err").scrollIntoView({ behavior: "smooth", block: "center" }); return;
+  }
+  const n = nuevas.length; scan.cands = []; scanErr(""); closeAll();
+  showToast(`${n} lente${n === 1 ? "" : "s"} añadida${n === 1 ? "" : "s"} al stock` + (r.fotoFail ? ` (${r.fotoFail} foto${r.fotoFail === 1 ? "" : "s"} sin subir: vuelve a escanearlas para ponerlas)` : ""));
 }
 
 
