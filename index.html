@@ -274,7 +274,7 @@ window.CONFIG = {
       <div id="reslist" style="display:flex;flex-direction:column;gap:12px"></div>
     </div>
   </section>
-  <div class="ver" id="ver">Versión 02/12/2026 (2) · guardado por tandas con reintentos</div>
+  <div class="ver" id="ver">Versión 02/12/2026 (3) · fotos guardadas sin límite de espacio</div>
 </main>
 
 <div class="scrim" id="scrim"></div>
@@ -399,7 +399,14 @@ const idb = {
       cur.onerror = () => ok(out);
     });
   },
-  async put(id, val) { try { const db = await this.open(); db.transaction("f", "readwrite").objectStore("f").put(val, id); } catch (e) {} }
+  async put(id, val) { try { const db = await this.open(); db.transaction("f", "readwrite").objectStore("f").put(val, id); } catch (e) {} },
+  async putP(id, val) {            // igual que put, pero espera a que quede escrito (y avisa si falla)
+    const db = await this.open();
+    return new Promise((ok, ko) => {
+      const tx = db.transaction("f", "readwrite"); tx.objectStore("f").put(val, id);
+      tx.oncomplete = () => ok(); tx.onerror = () => ko(tx.error || new Error("IndexedDB")); tx.onabort = () => ko(tx.error || new Error("IndexedDB"));
+    });
+  }
 };
 function fotoOf(l) {
   const id = String(l.id), v = state.fv && state.fv[id];
@@ -609,9 +616,31 @@ const KEY_D = "stock-eyecryl-bcn-eliminadas";
 const KEY_S = "stock-eyecryl-bcn-ultimo-escaneo";
 const KEY_F = "stock-eyecryl-bcn-fotos";
 function readLocalFotos() { try { return JSON.parse(store.get(KEY_F) || "{}") || {}; } catch (e) { return {}; } }
+/* Sin hoja de Google, las fotos se guardan en IndexedDB del móvil (cientos de MB) y no en
+   localStorage (solo ~5 MB, que se llenaba con unas 100 fotos: «el navegador no tiene espacio»). */
+const LF = "L:";
+async function localFotoPut(id, d) { await idb.putP(LF + String(id), { v: "L", d }); state.fotos[String(id)] = d; fotoMem.set(LF + String(id), { v: "L", d }); }
+async function loadLocal() {
+  state.res = readLocal(); state.deleted = readLocalDeleted(); state.lastScan = Number(store.get(KEY_S) || 0);
+  const lenses = readLocalLenses(); const oldF = readLocalFotos();
+  state.fotos = {};
+  for (const [k, v] of fotoMem) if (k.startsWith(LF) && v && v.d) state.fotos[k.slice(LF.length)] = v.d;
+  let moved = false;
+  try {   // migración: fotos que estaban dentro de localStorage -> IndexedDB, y se libera el espacio
+    for (const l of lenses) if (l.foto) { if (!state.fotos[String(l.id)]) await localFotoPut(l.id, l.foto); delete l.foto; moved = true; }
+    for (const id of Object.keys(oldF)) { if (oldF[id]) await localFotoPut(id, oldF[id]); moved = true; }
+    if (moved) { localStorage.setItem(KEY_L, JSON.stringify(lenses)); localStorage.removeItem(KEY_F); }
+  } catch (e) {
+    console.warn("Sin IndexedDB, se siguen usando las fotos de localStorage", e);
+    for (const l of lenses) if (l.foto && !state.fotos[String(l.id)]) state.fotos[String(l.id)] = l.foto;
+    Object.assign(state.fotos, oldF);
+  }
+  state.extra = lenses; state.loaded = true; render();
+  try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
+}
 async function saveFotos(list) {
   list.forEach((x) => { state.fotos[String(x.id)] = x.foto; }); render();
-  if (!API) { try { localStorage.setItem(KEY_F, JSON.stringify(state.fotos)); return true; } catch (e) { return false; } }
+  if (!API) { try { for (const x of list) await localFotoPut(x.id, x.foto); return true; } catch (e) { console.error(e); return false; } }
   try {
     const j = await post({ action: "fotos", fotos: list });
     list.forEach((x) => { const v = state.fv[String(x.id)]; if (v) rememberFoto(x.id, v, x.foto); });
@@ -637,7 +666,7 @@ async function post(body) {
 function readLocalLenses() { try { return JSON.parse(store.get(KEY_L) || "[]") || []; } catch (e) { return []; } }
 function readLocal() { try { return JSON.parse(store.get(KEY) || "{}") || {}; } catch (e) { return {}; } }
 async function load() {
-  if (!API) { state.res = readLocal(); state.extra = readLocalLenses(); state.deleted = readLocalDeleted(); state.fotos = readLocalFotos(); state.lastScan = Number(store.get(KEY_S) || 0); state.loaded = true; render(); return; }
+  if (!API) return loadLocal();
   if (state.busy) return;
   try {
     const j = await (await fetch(API, { cache: "no-store" })).json();
@@ -673,10 +702,14 @@ async function postRetry(body, tries) {
 async function saveLenses(nuevas, onProg) {
   if (!API) {
     const cur = readLocalLenses(); const ids = new Set(cur.map((l) => String(l.id)));
-    const merged = cur.concat(nuevas.filter((l) => !ids.has(String(l.id))));
-    try { localStorage.setItem(KEY_L, JSON.stringify(merged)); } catch (e) { return { ok: false, err: new Error("el navegador no tiene espacio") }; }
+    const fotoFail = [];
+    for (const l of nuevas) if (l.foto) { try { await localFotoPut(l.id, l.foto); } catch (e) { fotoFail.push(l.id); state.fotos[String(l.id)] = l.foto; } }
+    const sinFoto = (l) => { const c = Object.assign({}, l); if (!fotoFail.includes(l.id)) delete c.foto; return c; };
+    const merged = cur.map((l) => (l.foto && fotoMem.has(LF + String(l.id))) ? sinFoto(l) : l).concat(nuevas.filter((l) => !ids.has(String(l.id))).map(sinFoto));
+    try { localStorage.setItem(KEY_L, JSON.stringify(merged)); }
+    catch (e) { return { ok: false, err: new Error("la memoria de este navegador está llena") }; }
     nuevas.forEach((l) => state.deleted.delete(String(l.id))); store.set(KEY_D, JSON.stringify([...state.deleted]));
-    state.extra = merged; render(); return { ok: true };
+    state.extra = merged; render(); return { ok: true, fotoFail: fotoFail.length };
   }
   state.busy++;
   const prog = onProg || (() => {});
